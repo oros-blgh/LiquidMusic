@@ -9,6 +9,7 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
+import org.schabi.newpipe.extractor.channel.ChannelInfoItem
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
@@ -26,9 +27,16 @@ import org.schabi.newpipe.extractor.downloader.Request as NpRequest
 /** A YouTube playlist found by search. */
 data class PlaylistRef(val title: String, val url: String, val thumbnail: String, val uploader: String, val count: Long)
 
-enum class SearchFilter(val label: String) { ALL("All"), SONGS("Songs"), PLAYLISTS("Playlists") }
+/** An artist (YouTube Music artist channel) found by search. */
+data class ArtistRef(val name: String, val url: String, val thumbnail: String, val subscribers: Long)
 
-data class SearchResults(val tracks: List<Track>, val playlists: List<PlaylistRef>)
+enum class SearchFilter(val label: String) { ALL("All"), SONGS("Songs"), ARTISTS("Artists"), PLAYLISTS("Playlists") }
+
+data class SearchResults(
+    val tracks: List<Track>,
+    val playlists: List<PlaylistRef>,
+    val artists: List<ArtistRef> = emptyList()
+)
 
 /** Result of resolving a pasted or shared link. */
 data class LinkResult(
@@ -137,6 +145,12 @@ object Extractor {
     }
 
     private val playlistCache = HashMap<String, List<PlaylistRef>>()
+    private val artistCache = HashMap<String, List<ArtistRef>>()
+
+    /** Artist photos seen in search results, by lowercase name, for the artist page header. */
+    private val artistPhotos = HashMap<String, String>()
+
+    fun artistPhoto(name: String): String? = synchronized(artistPhotos) { artistPhotos[name.trim().lowercase()] }
 
     /**
      * Search with a filter. "Songs" uses YouTube Music's song search and falls
@@ -162,6 +176,31 @@ object Extractor {
             synchronized(searchCache) { searchCache[key] = result }
             SearchResults(result, emptyList())
         }
+        SearchFilter.ARTISTS -> withContext(Dispatchers.IO) {
+            val key = query.trim().lowercase()
+            synchronized(artistCache) { artistCache[key] }?.let { return@withContext SearchResults(emptyList(), emptyList(), it) }
+            init()
+            val service = ServiceList.YouTube
+            fun find(filter: String) = SearchInfo.getInfo(service, service.searchQHFactory.fromQuery(query, listOf(filter), ""))
+                .relatedItems.filterIsInstance<ChannelInfoItem>()
+                .map {
+                    ArtistRef(
+                        name = cleanArtist(it.name),
+                        url = it.url ?: "",
+                        thumbnail = it.thumbnails.maxByOrNull { th -> maxOf(th.width, 0) * maxOf(th.height, 0) }?.url ?: "",
+                        subscribers = it.subscriberCount
+                    )
+                }
+                .filter { it.url.isNotBlank() && it.name != "Unknown" }
+                .distinctBy { it.name.lowercase() }
+            // YouTube Music's artist search; plain channel search if music.youtube.com isn't reachable.
+            val artists = quietly { find("music_artists") }.orEmpty().ifEmpty { find("channels") }
+            synchronized(artistPhotos) {
+                artists.forEach { a -> if (a.thumbnail.isNotBlank()) artistPhotos.putIfAbsent(a.name.lowercase(), a.thumbnail) }
+            }
+            synchronized(artistCache) { artistCache[key] = artists }
+            SearchResults(emptyList(), emptyList(), artists)
+        }
         SearchFilter.PLAYLISTS -> withContext(Dispatchers.IO) {
             val key = query.trim().lowercase()
             synchronized(playlistCache) { playlistCache[key] }?.let { return@withContext SearchResults(emptyList(), it) }
@@ -182,6 +221,49 @@ object Extractor {
             synchronized(playlistCache) { playlistCache[key] = lists }
             SearchResults(emptyList(), lists)
         }
+    }
+
+    /**
+     * An artist's songs from YouTube Music, with songs actually by that artist
+     * first (search also returns features and look-alikes).
+     */
+    suspend fun artistSongs(name: String): List<Track> {
+        val songs = search(name, SearchFilter.SONGS).tracks
+        val wanted = name.trim().lowercase()
+        val (theirs, others) = songs.partition { t ->
+            t.artist.lowercase().split(",", "&", " and ", " x ").any { it.trim() == wanted }
+        }
+        return if (theirs.isEmpty()) songs else theirs + others
+    }
+
+    /**
+     * Songs for a mood. Searching songs for "sad songs" mostly finds songs *titled*
+     * that, so this reads real playlists people made for the mood and mixes them,
+     * falling back to song search. Not cached: refreshing gives a new mix.
+     */
+    suspend fun moodTracks(query: String): List<Track> = withContext(Dispatchers.IO) {
+        init()
+        val service = ServiceList.YouTube
+        fun playlists(filter: String): List<String> =
+            SearchInfo.getInfo(service, service.searchQHFactory.fromQuery(query, listOf(filter), ""))
+                .relatedItems.filterIsInstance<PlaylistInfoItem>()
+                .filter { it.streamCount !in 0L..7L }
+                .mapNotNull { it.url }
+        val found = quietly { playlists("music_playlists") }.orEmpty()
+            .ifEmpty { quietly { playlists("playlists") }.orEmpty() }
+
+        val mixed = ArrayList<Track>()
+        var used = 0
+        for (url in found.take(8).shuffled()) {
+            val songs = quietly { PlaylistInfo.getInfo(service, url).relatedItems.map { it.toTrack() } }.orEmpty()
+            val clean = RelatedFilter.songsOnly(songs)
+            if (clean.size < 5) continue
+            mixed += clean.shuffled().take(20)
+            if (++used == 3) break
+        }
+        val result = RelatedFilter.songsOnly(mixed).shuffled().take(40)
+        if (result.size >= 10) result
+        else (result + RelatedFilter.songsOnly(search(query, SearchFilter.SONGS).tracks)).distinctBy { it.url }
     }
 
     /** Resolves a single video link or a whole playlist link into tracks. */
@@ -233,18 +315,18 @@ object Extractor {
     }
 
     /**
-     * Playable audio streams for a video page, best match for the quality setting first.
+     * Playable audio streams for a video page, closest to [quality] first.
      * Throws if the page can't be extracted.
      */
-    suspend fun audioSources(pageUrl: String, preferM4a: Boolean = false): List<AudioSource> =
+    suspend fun audioSources(
+        pageUrl: String,
+        quality: AudioQuality = Settings.audioQuality,
+        preferM4a: Boolean = false
+    ): List<AudioSource> =
         withContext(Dispatchers.IO) {
             init()
             val info = StreamInfo.getInfo(pageUrl)
-            val target = when (AppState.mediaQuality) {
-                "low" -> 64
-                "high" -> 256
-                else -> 128
-            }
+            val target = quality.targetKbps
             info.audioStreams
                 .filter { it.isUrl && !it.content.isNullOrBlank() && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
                 .map { stream ->
@@ -260,32 +342,59 @@ object Extractor {
                 .distinctBy { it.url }
         }
 
+    /**
+     * Songs to play after (or alongside) a song, like a radio station.
+     *
+     * Uses YouTube's own radio mix for the song (the "Mix" playlists), falling
+     * back to the video's related items and then the artist's songs. Everything
+     * is cleaned up by [RelatedFilter]: no reuploads or remixes of the same
+     * song, nothing that isn't music, and at most three songs per artist.
+     */
     suspend fun getRelated(url: String, artist: String = "", title: String = ""): List<Track> =
         withContext(Dispatchers.IO) {
             init()
-            val results = mutableListOf<Track>()
-            val seen = mutableSetOf(url)
-            val cleanTitle = title.lowercase().replace(Regex("\\(.*?\\)|\\[.*?\\]"), "").trim()
+            val seed = Track(title = title, artist = artist, url = url)
+            val candidates = mutableListOf<Track>()
+            fun good() = RelatedFilter.filter(seed, candidates)
 
-            fun addIfGood(t: Track) {
-                if (t.url.isBlank() || !seen.add(t.url)) return
-                val tl = t.title.lowercase()
-                if (tl.contains("podcast") || tl.contains("episode") || t.artist.lowercase().contains("podcast")) return
-                if (t.duration > 0 && (t.duration < 60 || t.duration > 900)) return
-                if (cleanTitle.length > 4 && tl.contains(cleanTitle.take(20))) return // covers/remixes of the same song
-                results.add(t)
+            val id = youtubeVideoId(url)
+            if (id != null) {
+                // "RDAMVM" is the YouTube Music radio; "RD" the regular YouTube mix.
+                for (list in listOf("RDAMVM$id", "RD$id")) {
+                    candidates += quietly { mixTracks(id, list) }.orEmpty()
+                    if (good().size >= 15) break
+                }
             }
+            if (good().size < 8 && url.startsWith("http")) {
+                candidates += quietly {
+                    StreamInfo.getInfo(url).relatedItems.filterIsInstance<StreamInfoItem>().map { it.toTrack() }
+                }.orEmpty()
+            }
+            if (good().size < 8 && artist.isNotBlank() && artist != "Unknown") {
+                candidates += quietly { search(artist, SearchFilter.SONGS).tracks }.orEmpty()
+            }
+            good()
+        }
 
-            if (artist.isNotBlank() && artist != "Unknown") {
-                try { search(artist).forEach(::addIfGood) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-            }
-            if (results.size < 8 && url.startsWith("http")) {
-                try {
-                    StreamInfo.getInfo(url).relatedItems
-                        .filterIsInstance<StreamInfoItem>()
-                        .forEach { addIfGood(it.toTrack()) }
-                } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-            }
-            results.shuffled().take(10)
+    /** The first one or two pages of a YouTube mix playlist. */
+    private fun mixTracks(videoId: String, listId: String): List<Track> {
+        val service = ServiceList.YouTube
+        val url = "https://www.youtube.com/watch?v=$videoId&list=$listId"
+        val info = PlaylistInfo.getInfo(service, url)
+        val tracks = info.relatedItems.map { it.toTrack() }.toMutableList()
+        if (tracks.size < 40 && info.hasNextPage()) {
+            tracks += PlaylistInfo.getMoreItems(service, url, info.nextPage).items.map { it.toTrack() }
+        }
+        return tracks
+    }
+
+    /** Runs [block], returning null on failure (but still honouring cancellation). */
+    private inline fun <T> quietly(block: () -> T): T? =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
 }

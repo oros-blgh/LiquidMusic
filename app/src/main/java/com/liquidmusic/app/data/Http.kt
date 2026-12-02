@@ -171,17 +171,4 @@ object FileDownloader {
                 }
             }
         }
-
-    /** Saves a cover image next to the downloads (not in cache, so it isn't wiped). */
-    fun downloadCover(coverDir: File, url: String, name: String): String? = try {
-        Http.client.newCall(Request.Builder().url(url).header("User-Agent", Http.MOBILE_UA).build()).execute().use { resp ->
-            val body = resp.body
-            if (!resp.isSuccessful || body == null) return null
-            val file = File(coverDir, name)
-            file.outputStream().use { out -> body.byteStream().copyTo(out) }
-            if (file.length() > 100) file.absolutePath else { file.delete(); null }
-        }
-    } catch (e: Exception) {
-        null
-    }
 }

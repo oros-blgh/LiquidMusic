@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.ThumbnailUtils
 import android.view.KeyEvent
 import android.widget.RemoteViews
 import androidx.core.graphics.drawable.toBitmap
@@ -15,7 +16,7 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import com.liquidmusic.app.MainActivity
 import com.liquidmusic.app.R
-import com.liquidmusic.app.data.AppState
+import com.liquidmusic.app.data.Settings
 import com.liquidmusic.app.data.Track
 import com.liquidmusic.app.data.coverModel
 import kotlinx.coroutines.CoroutineScope
@@ -27,7 +28,7 @@ import kotlinx.coroutines.launch
 class LiquidWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         // The service may not be running: show the last known song.
-        val p = AppState.prefs(context)
+        val p = Settings.prefs(context)
         val views = WidgetUpdater.build(
             context,
             p.getString(WidgetUpdater.KEY_TITLE, null),
@@ -55,7 +56,7 @@ object WidgetUpdater {
         val ids = mgr.getAppWidgetIds(ComponentName(ctx, LiquidWidgetProvider::class.java))
         if (ids.isEmpty()) return
 
-        AppState.prefs(ctx).edit()
+        Settings.prefs(ctx).edit()
             .putString(KEY_TITLE, track?.title)
             .putString(KEY_ARTIST, track?.artist)
             .apply()
@@ -71,7 +72,9 @@ object WidgetUpdater {
         coverJob?.cancel()
         coverJob = scope.launch {
             val request = ImageRequest.Builder(ctx).data(model).size(256).allowHardware(false).build()
-            val bmp = ctx.imageLoader.execute(request).drawable?.toBitmap(256, 256) ?: return@launch
+            val loaded = ctx.imageLoader.execute(request).drawable?.toBitmap() ?: return@launch
+            // Crop to a square; squeezing a wide thumbnail into one distorts it.
+            val bmp = ThumbnailUtils.extractThumbnail(loaded, 256, 256)
             coverKey = model
             coverBitmap = bmp
             mgr.updateAppWidget(ids, build(ctx, track?.title, track?.artist, playing, bmp, progress))

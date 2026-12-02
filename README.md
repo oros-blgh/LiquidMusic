@@ -1,28 +1,42 @@
-# Liquid Music 2.1 — Kotlin / Jetpack Compose
+# Liquid Music
 
-Open-source Android music player and downloader for YouTube and local music.
+An open-source Android music player for YouTube and local music, built with Kotlin, Jetpack Compose and Media3.
 
 ## Features
-- **Premium UI**: true-black design, Home feed (mood chips, Listen again, Quick picks, your library), floating mini player (swipe up to open, sideways to skip), full-screen player tinted by the album art with Up next / Lyrics / Related sheet, album-style collection pages, one shared song menu (radio, play next, like, save to playlist, download, go to artist, share)
-- **Liked songs** works for streamed songs too, and listening **history** powers Home
-- **Search** YouTube (NewPipe Extractor), or paste / share a **video or playlist link** straight into the app
-- **Instant streaming** with gapless playback, a 512 MB stream cache and automatic re-resolving of expired stream URLs
-- Real **queue** handled by the player: auto-advance, proper shuffle, repeat all / one, drag-free reordering, undo on remove, save as playlist
-- **Lockscreen, notification, Bluetooth & headset controls** (Media3 MediaSession), pause on headphone unplug, audio focus
-- **Resumes where you left off** — queue and position survive restarts; headset "play" works even after the app was closed
-- **Synced lyrics** from LRCLIB (tap a line to jump to it)
-- **Background downloads** (WorkManager): progress, retry, cancel, Wi-Fi-only option, download a whole playlist/queue at once
-- Downloaded songs **play offline automatically**, even from saved queues and playlists
-- **Library**: liked songs, sort by title / artist / recently added / most played / recently played, import files (reads their tags & cover), **scan the phone's own music**
-- Playlists can hold streamed *and* local songs
-- Sleep timer (incl. "end of this song"), playback speed, skip silence
-- Home-screen widget with cover, previous / play-pause / next
-- Accent colour presets + custom picker
-- Stops playback when swiped away from recents (by design)
+- Search YouTube for songs, artists and playlists, or paste/share a video or playlist link
+- "Keep playing similar songs" built on YouTube's radio mixes, without remixes, reuploads or non-music
+- Long-press songs in your library to select several: play, queue, save to a playlist, download or remove
+- Instant streaming with a disk cache; downloads that keep running in the background
+- Lockscreen, notification, Bluetooth and home-screen widget controls
+- Playlists with custom covers, Liked songs, listening history
+- Synced lyrics (LRCLIB), sleep timer, system equalizer, skip silence
+- Themes (Deep, Black, Ink) and any accent colour
+- Editable mood chips, adjustable interface and text size, and a long list of player, queue and Home options
+- Queue tools (clear upcoming or played, remove repeats, clear all with undo)
+- Storage breakdown and a danger zone (delete downloads, reset settings, erase all data)
 
-## Build
-Open the folder in Android Studio → Build APK. Needs JDK 17 (see GRADLE_JDK_FIX.md).
+## Building
+Open the folder in Android Studio and run. Gradle must run on **JDK 17–21**
+(the project pins 21 in `gradle/gradle-daemon-jvm.properties`). If you see
+"Unsupported class file major version 69", set *Settings → Build Tools → Gradle → Gradle JDK* to JDK 21.
 
-## Notes
-- NewPipeExtractor breaks whenever YouTube changes things — update its version in `app/build.gradle.kts` regularly.
-- R8/minify is off: NewPipe needs keep rules before it can be enabled.
+## Project layout
+```
+app/src/main/java/com/liquidmusic/app/
+├── MainActivity.kt, LiquidApp.kt
+├── data/        AppState (UI + playback state), Settings, Prefs, Moods, MusicDb, Extractor (NewPipe),
+│                Covers, Downloads (WorkManager), Lyrics, LocalMedia, Storage, Http
+├── player/      PlaybackService (ExoPlayer + MediaSession), stream resolving and caching
+├── widget/      Home-screen widget
+└── ui/
+    ├── navigation/  App shell, routes, bottom dock, mini player, screen transitions
+    ├── screens/     Home, Search, Library, Collection, Player, Song picker, settings/
+    ├── sheets/      Song menu and playlist sheets
+    ├── components/  Reusable UI: artwork, rows, controls, motion, dialogs, brand
+    └── theme/       Colours and typography
+```
+
+## Credits
+- [NewPipe Extractor](https://github.com/TeamNewPipe/NewPipeExtractor) for YouTube data
+- [LRCLIB](https://lrclib.net) for lyrics
+- Bricolage Grotesque font (SIL Open Font License, see `FONT_LICENSE_OFL.txt`)

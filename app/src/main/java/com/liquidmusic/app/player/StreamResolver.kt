@@ -2,6 +2,7 @@ package com.liquidmusic.app.player
 
 import android.net.Uri
 import com.liquidmusic.app.data.Extractor
+import com.liquidmusic.app.data.Settings
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -25,7 +26,9 @@ object StreamResolver {
     /** Blocking — called on ExoPlayer's loader thread. */
     fun resolve(pageUrl: String): String {
         val now = System.currentTimeMillis()
-        cache[pageUrl]?.let { if (it.expiresAt > now + 60_000) return it.url }
+        // The chosen quality is part of the key: changing it must not reuse the old stream.
+        val key = "$pageUrl|${Settings.audioQuality.id}"
+        cache[key]?.let { if (it.expiresAt > now + 60_000) return it.url }
         val best = try {
             runBlocking { Extractor.audioSources(pageUrl) }.firstOrNull()
         } catch (e: Exception) {
@@ -33,12 +36,12 @@ object StreamResolver {
         } ?: throw IOException("No playable audio")
         val expire = Uri.parse(best.url).getQueryParameter("expire")?.toLongOrNull()?.times(1000)
             ?: (now + 3 * 60 * 60 * 1000L)
-        cache[pageUrl] = Entry(best.url, expire)
+        cache[key] = Entry(best.url, expire)
         return best.url
     }
 
     fun invalidate(pageUrl: String) {
-        cache.remove(pageUrl)
+        cache.keys.removeAll { it.startsWith("$pageUrl|") }
     }
 
     fun clear() = cache.clear()

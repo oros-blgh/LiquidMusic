@@ -39,7 +39,7 @@ object Downloads {
     fun enqueue(context: Context, track: Track) {
         if (track.isLocal || track.url.isBlank()) return
         val constraints = Constraints.Builder()
-            .setRequiredNetworkType(if (AppState.wifiOnlyDownloads) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiredNetworkType(if (Settings.wifiOnlyDownloads) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .setRequiresStorageNotLow(true)
             .build()
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
@@ -73,6 +73,11 @@ object Downloads {
         WorkManager.getInstance(context).cancelWorkById(id)
     }
 
+    /** Stops every queued and running download. */
+    fun cancelAll(context: Context) {
+        WorkManager.getInstance(context).cancelAllWorkByTag(TAG).result.get()
+    }
+
     fun clearFinished(context: Context) {
         WorkManager.getInstance(context).pruneWork()
     }
@@ -101,11 +106,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) : CoroutineW
         val thumbnail = inputData.getString("thumbnail") ?: ""
         val duration = inputData.getInt("duration", 0)
         val ctx = applicationContext
-        AppState.loadPrefs(ctx)
+        Settings.load(ctx)
 
         return try {
             setProgress(workDataOf("pct" to 0))
-            val source = Extractor.audioSources(url, preferM4a = true).firstOrNull()
+            val source = Extractor.audioSources(url, Settings.effectiveDownloadQuality, preferM4a = true).firstOrNull()
                 ?: return Result.failure(workDataOf("error" to "No downloadable audio"))
             val dest = File(Storage.root(ctx), Storage.safeName(title, url, source.ext))
             var lastPct = -1
@@ -121,9 +126,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) : CoroutineW
                 else if (runAttemptCount < 2) Result.retry()
                 else Result.failure(workDataOf("error" to "Download failed"))
             }
-            val cover = if (thumbnail.startsWith("http")) {
-                FileDownloader.downloadCover(Storage.covers(ctx), thumbnail, dest.nameWithoutExtension + ".jpg")
-            } else null
+            val coverFile = File(Storage.covers(ctx), dest.nameWithoutExtension + ".jpg")
+            val cover = if (thumbnail.startsWith("http") && Covers.save(thumbnail, coverFile)) coverFile.absolutePath else null
             MusicDb.get(ctx).upsertTrack(
                 path = dest.absolutePath,
                 title = title,

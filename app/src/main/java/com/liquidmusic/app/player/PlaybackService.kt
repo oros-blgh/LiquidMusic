@@ -3,6 +3,11 @@ package com.liquidmusic.app.player
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.SharedPreferences
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.audiofx.AudioEffect
+import android.os.Build
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -17,8 +22,13 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.liquidmusic.app.MainActivity
 import com.liquidmusic.app.data.AppState
+import com.liquidmusic.app.data.Extractor
+import com.liquidmusic.app.data.RelatedFilter
 import com.liquidmusic.app.data.MusicDb
+import com.liquidmusic.app.data.Prefs
+import com.liquidmusic.app.data.Settings
 import com.liquidmusic.app.widget.WidgetUpdater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,77 +37,41 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Owns the ExoPlayer and the whole queue. The UI talks to it only through a
- * MediaController (see AppState), exactly like the lockscreen, Bluetooth
- * headsets and the notification do — so they all stay in sync.
+ * Owns the ExoPlayer and the queue.
+ *
+ * The app's UI talks to it only through a MediaController (see AppState), the
+ * same way the lockscreen, notification, Bluetooth devices and widget do, so
+ * all of them stay in sync.
  */
 class PlaybackService : MediaSessionService() {
-    private var session: MediaSession? = null
     private lateinit var player: ExoPlayer
     private lateinit var prefs: SharedPreferences
+    private var session: MediaSession? = null
     private val db by lazy { MusicDb.get(this) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     private var saveJob: Job? = null
     private var sleepJob: Job? = null
+    private var widgetJob: Job? = null
+    private var relatedJob: Job? = null
+
+    /** Media IDs that already got one "re-resolve the stream URL" retry. */
     private val retried = HashSet<String>()
-    private var widgetTickJob: Job? = null
-
-    private fun computeProgress(p: Player): Float {
-        val d = p.duration
-        return if (d > 0) (p.currentPosition.toFloat() / d).coerceIn(0f, 1f) else -1f
-    }
-
-    private fun scheduleWidgetTicks() {
-        widgetTickJob?.cancel()
-        widgetTickJob = scope.launch {
-            while (true) {
-                if (player.isPlaying) {
-                    WidgetUpdater.update(this@PlaybackService, player.currentMediaItem?.let(MediaItems::toTrack), true, computeProgress(player))
-                }
-                delay(8_000)
-            }
-        }
-    }
     private var consecutiveFailures = 0
 
-    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-        when (key) {
-            AppState.KEY_SPEED -> player.setPlaybackSpeed(p.getFloat(key, 1f))
-            AppState.KEY_SKIP_SILENCE -> player.skipSilenceEnabled = p.getBoolean(key, false)
-            AppState.KEY_SLEEP_UNTIL -> scheduleSleep(p.getLong(key, 0L))
-            AppState.KEY_NORMALIZE -> applyNormalization(p.getString(key, "off") ?: "off")
-            AppState.KEY_MONO -> applyMono(p.getBoolean(key, false))
-        }
-    }
-
-    private fun applyNormalization(value: String) {
-        // Media3 doesn't ship a loudness normalizer; approximate with volume.
-        // These levels are conservative — full normalization would need an
-        // analyzing filter graph.
-        player.volume = when (value) {
-            "quiet" -> 0.6f
-            "loud" -> 1.0f
-            "normal" -> 0.85f
-            else -> 1.0f
-        }
-    }
-
-    private fun applyMono(enabled: Boolean) {
-        // ExoPlayer exposes a per-track channel count parameter via
-        // trackSelectionParameters; a cheaper approximation is to balance the
-        // stereo output by nudging volume — we leave the actual mixing to
-        // the OS accessibility "Mono audio" toggle when enabled. This stub
-        // keeps the preference wired so UX remains consistent.
-    }
+    // =====================================================================
+    // Lifecycle
+    // =====================================================================
 
     override fun onCreate() {
         super.onCreate()
-        AppState.loadPrefs(this)
-        prefs = AppState.prefs(this)
+        Settings.load(this)
+        prefs = Settings.prefs(this)
 
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(RoutingMediaSourceFactory(this))
@@ -113,38 +87,77 @@ class PlaybackService : MediaSessionService() {
                     .build(),
                 /* handleAudioFocus = */ true
             )
-            .setHandleAudioBecomingNoisy(true) // pause when headphones are unplugged
+            .setHandleAudioBecomingNoisy(Settings.pauseOnDisconnect)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
-        player.setPlaybackSpeed(AppState.playbackSpeed)
-        player.skipSilenceEnabled = AppState.skipSilence
-        applyNormalization(AppState.normalizeLoudness)
+        player.setPlaybackSpeed(Settings.playbackSpeed)
+        player.skipSilenceEnabled = Settings.skipSilence
         player.addListener(playerListener)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
-        scheduleWidgetTicks()
 
-        val openApp = PendingIntent.getActivity(
-            this, 0,
+        val openPlayer = PendingIntent.getActivity(
+            this,
+            0,
             Intent(this, MainActivity::class.java)
                 .putExtra(MainActivity.EXTRA_OPEN_PLAYER, true)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        // Lockscreen & notification need actual bitmap bytes; the URI alone isn't enough.
-        // Media3 1.4 doesn't ship an HTTP BitmapLoader, so we provide one.
         session = MediaSession.Builder(this, player)
+            // The lockscreen and notification need artwork bytes, not just a URL.
             .setBitmapLoader(CacheBitmapLoader(LiquidBitmapLoader(this)))
-            .setSessionActivity(openApp)
+            .setSessionActivity(openPlayer)
             .setCallback(SessionCallback())
             .build()
 
+        openAudioEffectSession(player.audioSessionId)
+        getSystemService(AudioManager::class.java).registerAudioDeviceCallback(headphoneCallback, null)
         restoreQueue()
-        scheduleSleep(prefs.getLong(AppState.KEY_SLEEP_UNTIL, 0L))
+        scheduleSleep(prefs.getLong(AppState.Key.SLEEP_UNTIL, 0L))
+        startWidgetUpdates()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
-    // ---------------- Player events ----------------
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Liquid Music stops when it's swiped away from recents (by design).
+        saveNow()
+        player.pause()
+        player.stop()
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        saveNow()
+        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+        getSystemService(AudioManager::class.java).unregisterAudioDeviceCallback(headphoneCallback)
+        closeAudioEffectSession(player.audioSessionId)
+        scope.cancel()
+        session?.release()
+        session = null
+        player.removeListener(playerListener)
+        player.release()
+        WidgetUpdater.update(this, null, false)
+        super.onDestroy()
+    }
+
+    // =====================================================================
+    // Settings that affect the player
+    // =====================================================================
+
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
+        when (key) {
+            Settings.Key.SPEED -> player.setPlaybackSpeed(p.getFloat(key, 1f))
+            Settings.Key.SKIP_SILENCE -> player.skipSilenceEnabled = p.getBoolean(key, false)
+            Settings.Key.PAUSE_ON_DISCONNECT -> player.setHandleAudioBecomingNoisy(p.getBoolean(key, true))
+            // (A removed key reads as its default, which is what "Reset settings" wants.)
+            AppState.Key.SLEEP_UNTIL -> scheduleSleep(p.getLong(key, 0L))
+        }
+    }
+
+    // =====================================================================
+    // Player events
+    // =====================================================================
 
     private val playerListener = object : Player.Listener {
         override fun onEvents(p: Player, events: Player.Events) {
@@ -156,26 +169,27 @@ class PlaybackService : MediaSessionService() {
                     Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
                     Player.EVENT_REPEAT_MODE_CHANGED
                 )
-            ) scheduleSave()
-
+            ) {
+                scheduleSave()
+            }
             if (events.containsAny(
                     Player.EVENT_TIMELINE_CHANGED,
                     Player.EVENT_MEDIA_ITEM_TRANSITION,
                     Player.EVENT_IS_PLAYING_CHANGED
                 )
             ) {
-                WidgetUpdater.update(this@PlaybackService, p.currentMediaItem?.let(MediaItems::toTrack), p.isPlaying, computeProgress(p))
+                updateWidget()
             }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val item = mediaItem ?: return
+            // Restoring the queue at startup isn't a "play".
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED && !player.playWhenReady) return
             val track = MediaItems.toTrack(item)
-            val key = track.localPath ?: track.url
             scope.launch {
                 withContext(Dispatchers.IO) {
-                    db.recordPlay(key)
+                    db.recordPlay(track.localPath ?: track.url)
                     db.recordHistory(track)
                 }
                 AppState.onLibraryChanged(this@PlaybackService)
@@ -187,31 +201,20 @@ class PlaybackService : MediaSessionService() {
                 consecutiveFailures = 0
                 player.currentMediaItem?.let { retried.remove(it.mediaId) }
             }
-            // Queue ran out and the user wants radio to keep going.
-            if (state == Player.STATE_ENDED && AppState.autoPlayRelated && !player.hasNextMediaItem()) {
-                val seed = player.currentMediaItem?.let(MediaItems::toTrack)
-                if (seed != null && seed.url.startsWith("http")) {
-                    scope.launch {
-                        val related = try {
-                            com.liquidmusic.app.data.Extractor.getRelated(seed.url, seed.artist, seed.title)
-                        } catch (e: Exception) { emptyList() }
-                        if (related.isNotEmpty()) {
-                            related.forEach { t -> player.addMediaItem(MediaItems.fromTrack(t)) }
-                            player.prepare()
-                            player.play()
-                        }
-                    }
-                }
-            }
+            if (state == Player.STATE_ENDED) continueWithRelatedSongs()
+        }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            openAudioEffectSession(audioSessionId)
         }
 
         override fun onPlayerError(error: PlaybackException) = handleError()
     }
 
     /**
-     * First failure of a streamed song: the stream URL probably expired, so
-     * resolve it again and retry from the same position. Second failure: skip
-     * ahead, but stop after a few songs in a row fail (e.g. no internet).
+     * First failure of a streamed song: its stream URL probably expired, so
+     * resolve it again and retry. After that, skip ahead — but give up after
+     * three songs fail in a row (e.g. there's no internet).
      */
     private fun handleError() {
         val item = player.currentMediaItem ?: return
@@ -228,50 +231,174 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    // ---------------- Persistence ----------------
+    /** "Keep playing similar songs": when the queue runs out, append related songs. */
+    private fun continueWithRelatedSongs() {
+        if (!Settings.autoPlayRelated || player.hasNextMediaItem() || relatedJob?.isActive == true) return
+        val seed = player.currentMediaItem?.let(MediaItems::toTrack) ?: return
+        if (!seed.url.startsWith("http")) return
+        relatedJob = scope.launch {
+            val related = try {
+                Extractor.getRelated(seed.url, seed.artist, seed.title)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptyList()
+            }
+            // Don't repeat anything this session already queued.
+            val queued = (0 until player.mediaItemCount).map { MediaItems.toTrack(player.getMediaItemAt(it)) }
+            val fresh = RelatedFilter.excluding(related, queued)
+            if (fresh.isEmpty()) return@launch
+            // The user may have queued or started something else while this loaded.
+            if (player.playbackState != Player.STATE_ENDED || player.currentMediaItem?.mediaId != seed.url) return@launch
+            trimPlayed()
+            val firstNew = player.mediaItemCount
+            player.addMediaItems(fresh.map { MediaItems.fromTrack(AppState.withLocal(it)) })
+            player.seekToDefaultPosition(firstNew)
+            player.prepare()
+            player.play()
+        }
+    }
+
+    /** Keeps an endless radio queue from growing forever, per the "played songs to keep" setting. */
+    private fun trimPlayed() {
+        val keep = Prefs.keepPlayed.value
+        if (keep < 0 || player.shuffleModeEnabled || player.repeatMode != Player.REPEAT_MODE_OFF) return
+        val extra = player.currentMediaItemIndex + 1 - keep
+        if (extra <= 0) return
+        // The current (finished) song can only go once the new ones are in, so never remove it here.
+        player.removeMediaItems(0, minOf(extra, player.currentMediaItemIndex))
+    }
+
+    // =====================================================================
+    // Headphones: resume on connect
+    // =====================================================================
+
+    private val headphoneTypes = buildSet {
+        add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
+        add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
+        add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+        add(AudioDeviceInfo.TYPE_USB_HEADSET)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+    }
+
+    private val headphoneCallback = object : AudioDeviceCallback() {
+        // The callback reports already-connected devices when registered; ignore that first call.
+        private var primed = false
+
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (!primed) {
+                primed = true
+                return
+            }
+            val isHeadphones = addedDevices.any { it.isSink && it.type in headphoneTypes }
+            if (isHeadphones && Settings.resumeOnConnect && player.mediaItemCount > 0 && !player.isPlaying) {
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.play()
+            }
+        }
+    }
+
+    // =====================================================================
+    // System equalizer
+    // =====================================================================
+
+    /** Lets the system equalizer (and EQ apps) attach to the player's audio. */
+    private fun openAudioEffectSession(id: Int) {
+        if (id == C.AUDIO_SESSION_ID_UNSET) return
+        AppState.audioSessionId = id
+        sendBroadcast(
+            Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                .putExtra(AudioEffect.EXTRA_AUDIO_SESSION, id)
+                .putExtra(AudioEffect.EXTRA_PACKAGE_NAME, packageName)
+                .putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+        )
+    }
+
+    private fun closeAudioEffectSession(id: Int) {
+        if (id == C.AUDIO_SESSION_ID_UNSET) return
+        sendBroadcast(
+            Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+                .putExtra(AudioEffect.EXTRA_AUDIO_SESSION, id)
+                .putExtra(AudioEffect.EXTRA_PACKAGE_NAME, packageName)
+        )
+    }
+
+    // =====================================================================
+    // Home-screen widget
+    // =====================================================================
+
+    private fun progressFraction(): Float {
+        val d = player.duration
+        return if (d > 0) (player.currentPosition.toFloat() / d).coerceIn(0f, 1f) else -1f
+    }
+
+    private fun updateWidget() {
+        WidgetUpdater.update(this, player.currentMediaItem?.let(MediaItems::toTrack), player.isPlaying, progressFraction())
+    }
+
+    /** Refreshes the widget's progress bar every few seconds while playing. */
+    private fun startWidgetUpdates() {
+        widgetJob = scope.launch {
+            while (isActive) {
+                delay(8_000)
+                if (player.isPlaying) updateWidget()
+            }
+        }
+    }
+
+    // =====================================================================
+    // Saving and restoring the queue
+    // =====================================================================
 
     private fun restoreQueue() {
         scope.launch {
             val saved = withContext(Dispatchers.IO) { db.loadQueue() }
             if (saved.isEmpty() || player.mediaItemCount > 0) return@launch
-            val index = prefs.getInt(AppState.KEY_QUEUE_INDEX, 0).coerceIn(0, saved.lastIndex)
-            val position = prefs.getLong(AppState.KEY_QUEUE_POS, 0L).coerceAtLeast(0L)
+            val index = prefs.getInt(AppState.Key.QUEUE_INDEX, 0).coerceIn(0, saved.lastIndex)
+            val position = prefs.getLong(AppState.Key.QUEUE_POSITION, 0L).coerceAtLeast(0L)
             player.setMediaItems(saved.map(MediaItems::fromTrack), index, position)
-            player.shuffleModeEnabled = prefs.getBoolean(AppState.KEY_SHUFFLE, false)
-            player.repeatMode = prefs.getInt(AppState.KEY_REPEAT, Player.REPEAT_MODE_OFF)
+            player.shuffleModeEnabled = prefs.getBoolean(AppState.Key.SHUFFLE, false)
+            player.repeatMode = prefs.getInt(AppState.Key.REPEAT, Player.REPEAT_MODE_OFF)
         }
     }
 
-    private fun snapshot() = (0 until player.mediaItemCount).map { MediaItems.toTrack(player.getMediaItemAt(it)) }
+    private fun queueSnapshot() = (0 until player.mediaItemCount).map { MediaItems.toTrack(player.getMediaItemAt(it)) }
 
-    private fun saveState() {
+    private fun savePosition() {
         prefs.edit()
-            .putInt(AppState.KEY_QUEUE_INDEX, player.currentMediaItemIndex)
-            .putLong(AppState.KEY_QUEUE_POS, player.currentPosition)
-            .putBoolean(AppState.KEY_SHUFFLE, player.shuffleModeEnabled)
-            .putInt(AppState.KEY_REPEAT, player.repeatMode)
+            .putInt(AppState.Key.QUEUE_INDEX, player.currentMediaItemIndex)
+            .putLong(AppState.Key.QUEUE_POSITION, player.currentPosition)
+            .putBoolean(AppState.Key.SHUFFLE, player.shuffleModeEnabled)
+            .putInt(AppState.Key.REPEAT, player.repeatMode)
             .apply()
     }
 
+    /** Debounced save: many events arrive in bursts. */
     private fun scheduleSave() {
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(1_500)
-            val items = snapshot()
-            saveState()
+            val items = queueSnapshot()
+            savePosition()
             withContext(Dispatchers.IO + NonCancellable) { db.saveQueue(items) }
         }
     }
 
-    /** Used when the service is going away; the queue is small, so this is quick. */
+    /** Immediate save when the service is going away. The queue is small, so this is quick. */
     private fun saveNow() {
         if (!::player.isInitialized) return
         saveJob?.cancel()
-        saveState()
-        try { db.saveQueue(snapshot()) } catch (_: Exception) {}
+        savePosition()
+        try {
+            db.saveQueue(queueSnapshot())
+        } catch (_: Exception) {
+            // Best effort while shutting down.
+        }
     }
 
-    // ---------------- Sleep timer ----------------
+    // =====================================================================
+    // Sleep timer
+    // =====================================================================
 
     private fun scheduleSleep(until: Long) {
         sleepJob?.cancel()
@@ -280,37 +407,16 @@ class PlaybackService : MediaSessionService() {
             val wait = until - System.currentTimeMillis()
             if (wait > 0) delay(wait)
             player.pause()
-            prefs.edit().putLong(AppState.KEY_SLEEP_UNTIL, 0L).apply()
+            prefs.edit().putLong(AppState.Key.SLEEP_UNTIL, 0L).apply()
         }
     }
 
-    // ---------------- Lifecycle ----------------
-
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        // Liquid Music stops when swiped away from recents (by design).
-        saveNow()
-        player.pause()
-        player.stop()
-        stopSelf()
-    }
-
-    override fun onDestroy() {
-        saveNow()
-        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
-        widgetTickJob?.cancel()
-        scope.cancel()
-        session?.release()
-        session = null
-        player.removeListener(playerListener)
-        player.release()
-        WidgetUpdater.update(this, null, false)
-        super.onDestroy()
-    }
-
-    // ---------------- Session callback ----------------
+    // =====================================================================
+    // Session callback
+    // =====================================================================
 
     private inner class SessionCallback : MediaSession.Callback {
-        /** Items from controllers arrive without their URI — rebuild them from metadata. */
+        /** Items from controllers arrive without their URI, so rebuild them from metadata. */
         override fun onAddMediaItems(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -318,7 +424,7 @@ class PlaybackService : MediaSessionService() {
         ): ListenableFuture<MutableList<MediaItem>> =
             Futures.immediateFuture(mediaItems.map { MediaItems.fromTrack(MediaItems.toTrack(it)) }.toMutableList())
 
-        /** "Play" from a headset, the widget or the system media controls after the app was closed. */
+        /** "Play" from a headset, the widget or system media controls after the app was closed. */
         override fun onPlaybackResumption(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo
@@ -329,8 +435,8 @@ class PlaybackService : MediaSessionService() {
             } else {
                 MediaSession.MediaItemsWithStartPosition(
                     saved.map(MediaItems::fromTrack),
-                    prefs.getInt(AppState.KEY_QUEUE_INDEX, 0).coerceIn(0, saved.lastIndex),
-                    prefs.getLong(AppState.KEY_QUEUE_POS, 0L).coerceAtLeast(0L)
+                    prefs.getInt(AppState.Key.QUEUE_INDEX, 0).coerceIn(0, saved.lastIndex),
+                    prefs.getLong(AppState.Key.QUEUE_POSITION, 0L).coerceAtLeast(0L)
                 )
             }
         }

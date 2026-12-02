@@ -2,17 +2,13 @@ package com.liquidmusic.app.data
 
 import android.content.ComponentName
 import android.content.Context
-import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
@@ -23,6 +19,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.liquidmusic.app.player.MediaItems
 import com.liquidmusic.app.player.PlaybackService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,12 +29,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * UI-facing state. Playback state mirrors the PlaybackService's player via a
- * MediaController; every playback command goes through that controller.
- * All state here is Compose state and must be written on the main thread.
- */
-/** Song whose action sheet is open; playlist info enables "Remove from this playlist". */
+/** A song whose action sheet is open. Playlist info enables "Remove from this playlist". */
 data class SheetRequest(
     val track: Track,
     val libraryTrack: LibraryTrack? = null,
@@ -45,187 +37,53 @@ data class SheetRequest(
     val playlistPosition: Int? = null
 )
 
+/**
+ * App-wide UI state.
+ *
+ * - **Library**: which songs are downloaded or liked, and a version counter
+ *   screens watch to know when to reload.
+ * - **Playback**: a mirror of the [PlaybackService] player, kept in sync through
+ *   a MediaController. Every playback command goes through that controller.
+ * - **UI requests**: global sheets (song menu, new playlist…) and snackbar messages.
+ *
+ * All state here is Compose state and must be written on the main thread.
+ * User preferences live in [Settings].
+ */
 object AppState {
-    // ---------- Preference keys ----------
-    const val PREFS = "liquid_prefs"
-    const val KEY_ACCENT = "accent_hex"
-    const val KEY_SPEED = "playback_speed"
-    const val KEY_SKIP_SILENCE = "skip_silence"
-    const val KEY_OFFLINE_BADGE = "offline_badge"
-    const val KEY_QUALITY = "media_quality"
-    const val KEY_WIFI_ONLY = "wifi_only_downloads"
-    const val KEY_SLEEP_UNTIL = "sleep_until"
-    const val KEY_QUEUE_INDEX = "queue_index"
-    const val KEY_QUEUE_POS = "queue_pos"
-    const val KEY_SHUFFLE = "shuffle"
-    const val KEY_REPEAT = "repeat_mode"
-    const val KEY_RECENT = "recent_searches_ordered"
-    const val KEY_PERMS_ASKED = "perms_asked"
-    const val KEY_THEME_VARIANT = "theme_variant"
-    const val KEY_NORMALIZE = "normalize_loudness"
-    const val KEY_RESUME_HEADPHONES = "resume_headphones"
-    const val KEY_HAPTICS = "haptics"
-    const val KEY_MONO = "mono_audio"
-    const val KEY_LYRICS_ON_OPEN = "lyrics_default_open"
-    const val KEY_DOWNLOAD_QUALITY = "download_quality"
-    const val KEY_CACHE_MB = "cache_mb"
-    const val KEY_STATS_HUD = "stats_hud"
-    const val KEY_AUTO_PLAY_RELATED = "auto_play_related"
-
-    fun prefs(context: Context): SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    /** Saved playback state (not user settings). */
+    object Key {
+        const val SLEEP_UNTIL = "sleep_until"
+        const val QUEUE_INDEX = "queue_index"
+        const val QUEUE_POSITION = "queue_pos"
+        const val SHUFFLE = "shuffle"
+        const val REPEAT = "repeat_mode"
+        const val RECENT_SEARCHES = "recent_searches_ordered"
+        const val PERMISSIONS_ASKED = "perms_asked"
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    // ---------- Settings ----------
-    var accentColor by mutableStateOf(com.liquidmusic.app.ui.theme.LiquidColors.Mercury); private set
-    var playbackSpeed by mutableFloatStateOf(1f); private set
-    var skipSilence by mutableStateOf(false); private set
-    var showOfflineBadge by mutableStateOf(true); private set
-    var mediaQuality by mutableStateOf("medium"); private set // low / medium / high
-    var wifiOnlyDownloads by mutableStateOf(false); private set
+    // =====================================================================
+    // Library
+    // =====================================================================
 
-    // --- Extended settings ---
-    /** Surface theme: "deep" (default inky navy), "midnight" (pure black), "ink" (warm sepia-dark). */
-    var themeVariant by mutableStateOf("deep"); private set
-    /** Loudness normalization: "off", "quiet", "normal", "loud". Sets ExoPlayer target gain. */
-    var normalizeLoudness by mutableStateOf("off"); private set
-    /** Auto-resume playback when headphones reconnect. */
-    var resumeOnHeadphones by mutableStateOf(false); private set
-    var hapticsEnabled by mutableStateOf(true); private set
-    var monoAudio by mutableStateOf(false); private set
-    /** Show lyrics by default when opening the full player if they exist. */
-    var lyricsOnOpen by mutableStateOf(false); private set
-    /** "low" / "medium" / "high" / "same" (match streaming). */
-    var downloadQuality by mutableStateOf("same"); private set
-    /** Stream cache size in megabytes (default 512). */
-    var cacheMb by mutableFloatStateOf(512f); private set
-    /** Technical HUD on the player (codec, bitrate, buffer). */
-    var statsHud by mutableStateOf(false); private set
-    /** Automatically queue related songs when the queue runs out. */
-    var autoPlayRelated by mutableStateOf(true); private set
-
-    @Volatile private var prefsLoaded = false
-
-    /** Safe to call from anywhere (activity, service, worker); only loads once. */
-    fun loadPrefs(context: Context) {
-        if (prefsLoaded) return
-        val p = prefs(context)
-        accentColor = parseHex(p.getString(KEY_ACCENT, null)) ?: com.liquidmusic.app.ui.theme.LiquidColors.Mercury
-        playbackSpeed = p.getFloat(KEY_SPEED, 1f)
-        skipSilence = p.getBoolean(KEY_SKIP_SILENCE, false)
-        showOfflineBadge = p.getBoolean(KEY_OFFLINE_BADGE, true)
-        mediaQuality = p.getString(KEY_QUALITY, "medium") ?: "medium"
-        wifiOnlyDownloads = p.getBoolean(KEY_WIFI_ONLY, false)
-        sleepUntil = p.getLong(KEY_SLEEP_UNTIL, 0L)
-        themeVariant = p.getString(KEY_THEME_VARIANT, "deep") ?: "deep"
-        normalizeLoudness = p.getString(KEY_NORMALIZE, "off") ?: "off"
-        resumeOnHeadphones = p.getBoolean(KEY_RESUME_HEADPHONES, false)
-        hapticsEnabled = p.getBoolean(KEY_HAPTICS, true)
-        monoAudio = p.getBoolean(KEY_MONO, false)
-        lyricsOnOpen = p.getBoolean(KEY_LYRICS_ON_OPEN, false)
-        downloadQuality = p.getString(KEY_DOWNLOAD_QUALITY, "same") ?: "same"
-        cacheMb = p.getFloat(KEY_CACHE_MB, 512f)
-        statsHud = p.getBoolean(KEY_STATS_HUD, false)
-        autoPlayRelated = p.getBoolean(KEY_AUTO_PLAY_RELATED, true)
-        prefsLoaded = true
-    }
-
-    private fun parseHex(hex: String?): Color? =
-        try { hex?.let { Color(android.graphics.Color.parseColor("#$it")) } } catch (e: Exception) { null }
-
-    fun setAccent(context: Context, color: Color) {
-        accentColor = color
-        val hex = String.format("%06X", color.toArgb() and 0xFFFFFF)
-        prefs(context).edit().putString(KEY_ACCENT, hex).apply()
-    }
-
-    /** The service picks up speed / skip-silence changes through its preference listener. */
-    fun setSpeed(context: Context, speed: Float) {
-        playbackSpeed = speed
-        prefs(context).edit().putFloat(KEY_SPEED, speed).apply()
-    }
-
-    fun setSkipSilence(context: Context, enabled: Boolean) {
-        skipSilence = enabled
-        prefs(context).edit().putBoolean(KEY_SKIP_SILENCE, enabled).apply()
-    }
-
-    fun setOfflineBadge(context: Context, enabled: Boolean) {
-        showOfflineBadge = enabled
-        prefs(context).edit().putBoolean(KEY_OFFLINE_BADGE, enabled).apply()
-    }
-
-    fun setMediaQuality(context: Context, quality: String) {
-        mediaQuality = quality
-        prefs(context).edit().putString(KEY_QUALITY, quality).apply()
-    }
-
-    fun setWifiOnlyDownloads(context: Context, enabled: Boolean) {
-        wifiOnlyDownloads = enabled
-        prefs(context).edit().putBoolean(KEY_WIFI_ONLY, enabled).apply()
-    }
-
-    fun setThemeVariant(context: Context, value: String) {
-        themeVariant = value
-        prefs(context).edit().putString(KEY_THEME_VARIANT, value).apply()
-    }
-
-    fun setNormalizeLoudness(context: Context, value: String) {
-        normalizeLoudness = value
-        prefs(context).edit().putString(KEY_NORMALIZE, value).apply()
-    }
-
-    fun setResumeOnHeadphones(context: Context, enabled: Boolean) {
-        resumeOnHeadphones = enabled
-        prefs(context).edit().putBoolean(KEY_RESUME_HEADPHONES, enabled).apply()
-    }
-
-    fun setHaptics(context: Context, enabled: Boolean) {
-        hapticsEnabled = enabled
-        prefs(context).edit().putBoolean(KEY_HAPTICS, enabled).apply()
-    }
-
-    fun setMono(context: Context, enabled: Boolean) {
-        monoAudio = enabled
-        prefs(context).edit().putBoolean(KEY_MONO, enabled).apply()
-    }
-
-    fun setLyricsOnOpen(context: Context, enabled: Boolean) {
-        lyricsOnOpen = enabled
-        prefs(context).edit().putBoolean(KEY_LYRICS_ON_OPEN, enabled).apply()
-    }
-
-    fun setDownloadQuality(context: Context, value: String) {
-        downloadQuality = value
-        prefs(context).edit().putString(KEY_DOWNLOAD_QUALITY, value).apply()
-    }
-
-    fun setCacheMb(context: Context, mb: Float) {
-        cacheMb = mb
-        prefs(context).edit().putFloat(KEY_CACHE_MB, mb).apply()
-    }
-
-    fun setStatsHud(context: Context, enabled: Boolean) {
-        statsHud = enabled
-        prefs(context).edit().putBoolean(KEY_STATS_HUD, enabled).apply()
-    }
-
-    fun setAutoPlayRelated(context: Context, enabled: Boolean) {
-        autoPlayRelated = enabled
-        prefs(context).edit().putBoolean(KEY_AUTO_PLAY_RELATED, enabled).apply()
-    }
-
-    // ---------- Library ----------
-
-    /** Source URL → local path of every downloaded song. Used for "saved" icons and offline playback. */
+    /** Source URL → local path of every downloaded song. */
     val downloaded = mutableStateMapOf<String, String>()
 
-    /** Paths/URLs of liked songs. */
+    /** Paths and URLs of liked songs. */
     var likedKeys by mutableStateOf<Set<String>>(emptySet()); private set
+
+    /** Bumped whenever the library changes, so screens know to reload. */
+    var libraryVersion by mutableIntStateOf(0); private set
 
     fun isLiked(t: Track): Boolean =
         t.url in likedKeys || (t.localPath != null && t.localPath in likedKeys)
+
+    fun downloadedPath(url: String): String? = downloaded[url]
+
+    /** Swaps in the downloaded copy of a streamed song when there is one. */
+    fun withLocal(t: Track): Track =
+        if (t.localPath.isNullOrBlank()) downloaded[t.url]?.let { t.copy(localPath = it) } ?: t else t
 
     fun toggleLike(context: Context, t: Track) {
         val app = context.applicationContext
@@ -238,16 +96,29 @@ object AppState {
         }
     }
 
-    /** Bumped whenever the library changes, so screens know to reload. */
-    var libraryVersion by mutableIntStateOf(0); private set
+    // These run here, not in the sheet that asks: the sheet closes at once,
+    // and work started in its own scope would be cancelled with it.
 
-    fun downloadedPath(url: String): String? = downloaded[url]
+    fun removeFromPlaylist(context: Context, playlistId: Long, position: Int) {
+        val app = context.applicationContext
+        scope.launch {
+            withContext(Dispatchers.IO) { MusicDb.get(app).removeFromPlaylist(playlistId, position) }
+            onLibraryChanged(app)
+            toast("Removed from playlist")
+        }
+    }
 
-    /** Swaps in the downloaded copy of a streamed song when we have one. */
-    fun withLocal(t: Track): Track =
-        if (t.localPath.isNullOrBlank()) downloaded[t.url]?.let { t.copy(localPath = it) } ?: t else t
+    fun removeFromLibrary(context: Context, tracks: List<LibraryTrack>) {
+        val app = context.applicationContext
+        scope.launch {
+            withContext(Dispatchers.IO) { tracks.forEach { MusicDb.get(app).deleteTrack(app, it) } }
+            repairQueue()
+            onLibraryChanged(app)
+            toast(if (tracks.size == 1) "Removed from library" else "Removed ${tracks.size} songs")
+        }
+    }
 
-    /** Thread-safe: call from workers or the UI after anything changes the library. */
+    /** Reloads library-derived state. Safe to call from workers and the service. */
     fun onLibraryChanged(context: Context) {
         val app = context.applicationContext
         scope.launch {
@@ -262,7 +133,11 @@ object AppState {
         }
     }
 
-    // ---------- Transient messages (shown as a snackbar) ----------
+    // =====================================================================
+    // UI requests
+    // =====================================================================
+
+    /** Short message shown in a snackbar. */
     var message by mutableStateOf<String?>(null); private set
     private var messageJob: Job? = null
 
@@ -275,9 +150,41 @@ object AppState {
         }
     }
 
-    // ---------- Playback state (mirrors the service) ----------
+    /** Song whose action sheet is open. */
+    var sheet by mutableStateOf<SheetRequest?>(null)
+
+    fun openSheet(track: Track, libraryTrack: LibraryTrack? = null, playlistId: Long? = null, playlistPosition: Int? = null) {
+        sheet = SheetRequest(track, libraryTrack, playlistId, playlistPosition)
+    }
+
+    /** Songs for the "New playlist" sheet (empty list = a blank playlist). */
+    var createPlaylistRequest by mutableStateOf<List<Track>?>(null)
+
+    fun createPlaylist(withSongs: List<Track> = emptyList()) {
+        createPlaylistRequest = withSongs
+    }
+
+    /** Songs for the "Save to playlist" sheet. */
+    var addToPlaylistRequest by mutableStateOf<List<Track>?>(null)
+
+    fun addToPlaylist(tracks: List<Track>) {
+        if (tracks.isNotEmpty()) addToPlaylistRequest = tracks
+    }
+
+    /** Text (a shared link, an artist name…) waiting for the Search screen to pick it up. */
+    var pendingQuery by mutableStateOf<String?>(null)
+
+    /** Hides the mini player until something new starts playing. */
+    var miniPlayerDismissed by mutableStateOf(false)
+
+    // =====================================================================
+    // Playback state (mirrors the service)
+    // =====================================================================
+
     val queue = mutableStateListOf<Track>()
     var currentIndex by mutableIntStateOf(-1); private set
+    /** 1-based place of the current song in play order (which differs from [currentIndex] when shuffling). */
+    var playPosition by mutableIntStateOf(0); private set
     var current by mutableStateOf<Track?>(null); private set
     var nextTrack by mutableStateOf<Track?>(null); private set
     var isPlaying by mutableStateOf(false); private set
@@ -288,44 +195,21 @@ object AppState {
     var durationMs by mutableLongStateOf(0L); private set
     var shuffle by mutableStateOf(false); private set
     var repeatMode by mutableIntStateOf(Player.REPEAT_MODE_OFF); private set
-    var miniPlayerDismissed by mutableStateOf(false)
 
-    /** Song whose action sheet (play next, like, download…) is open. */
-    var sheet by mutableStateOf<SheetRequest?>(null)
+    /** For the stats overlay: codec, bitrate and sample rate of the playing stream. */
+    var streamInfo by mutableStateOf<String?>(null); private set
+    var bufferedMs by mutableLongStateOf(0L); private set
 
-    fun openSheet(track: Track, libraryTrack: LibraryTrack? = null, playlistId: Long? = null, playlistPosition: Int? = null) {
-        sheet = SheetRequest(track, libraryTrack, playlistId, playlistPosition)
-    }
+    /** The player's audio session, for the system equalizer. Set by the service. */
+    @Volatile var audioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
 
-    /** Opens the "New playlist" sheet (optionally pre-filled with songs). Hosted by MainActivity. */
-    var createPlaylistRequest by mutableStateOf<List<Track>?>(null)
-    fun createPlaylist(withSongs: List<Track> = emptyList()) {
-        createPlaylistRequest = withSongs
-    }
+    val progress: Float
+        get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 
-    /** Opens the "Save to playlist" sheet for these songs. Hosted by MainActivity. */
-    var addToPlaylistRequest by mutableStateOf<List<Track>?>(null)
-    fun addToPlaylist(tracks: List<Track>) {
-        if (tracks.isNotEmpty()) addToPlaylistRequest = tracks
-    }
+    // =====================================================================
+    // Sleep timer (runs in the service; this is just the display)
+    // =====================================================================
 
-    /** Plays a song followed by related songs ("radio"). */
-    fun startRadio(track: Track) {
-        playQueue(listOf(track))
-        toast("Starting radio…")
-        scope.launch {
-            val related = try { Extractor.getRelated(track.url, track.artist, track.title) } catch (e: Exception) { emptyList() }
-            if (related.isEmpty()) toast("Couldn't find related songs")
-            else withController { c -> c.addMediaItems(related.map { MediaItems.fromTrack(withLocal(it)) }) }
-        }
-    }
-
-    /** Text (a shared link, an artist name…) waiting for the Search screen to pick it up. */
-    var pendingQuery by mutableStateOf<String?>(null)
-
-    val progress: Float get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-
-    // ---------- Sleep timer (runs in the service; this is just the display) ----------
     var sleepUntil by mutableLongStateOf(0L); private set
     var sleepRemainingSec by mutableIntStateOf(0); private set
 
@@ -347,10 +231,13 @@ object AppState {
     private fun setSleepUntil(context: Context, until: Long) {
         sleepUntil = until
         sleepRemainingSec = if (until > 0) ((until - System.currentTimeMillis()) / 1000).toInt() else 0
-        prefs(context).edit().putLong(KEY_SLEEP_UNTIL, until).apply()
+        Settings.prefs(context).edit().putLong(Key.SLEEP_UNTIL, until).apply()
     }
 
-    // ---------- Controller connection ----------
+    // =====================================================================
+    // Controller connection
+    // =====================================================================
+
     private var controller: MediaController? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private val pending = ArrayList<(MediaController) -> Unit>()
@@ -360,21 +247,26 @@ object AppState {
     fun connect(context: Context) {
         if (controller != null || controllerFuture != null) return
         val app = context.applicationContext
-        loadPrefs(app)
+        Settings.load(app)
+        sleepUntil = Settings.prefs(app).getLong(Key.SLEEP_UNTIL, 0L)
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
         val future = MediaController.Builder(app, token).buildAsync()
         controllerFuture = future
         future.addListener({
             if (controllerFuture !== future) return@addListener // disconnected meanwhile
             controllerFuture = null
-            val c = try { future.get() } catch (e: Exception) { null }
+            val c = try {
+                future.get()
+            } catch (e: Exception) {
+                null
+            }
             if (c == null) {
                 pending.clear()
                 return@addListener
             }
             controller = c
             c.addListener(listener)
-            sync(c, full = true)
+            sync(c, fullQueue = true)
             val queued = pending.toList()
             pending.clear()
             queued.forEach { it(c) }
@@ -399,7 +291,7 @@ object AppState {
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
-            sync(player, full = events.contains(Player.EVENT_TIMELINE_CHANGED))
+            sync(player, fullQueue = events.contains(Player.EVENT_TIMELINE_CHANGED))
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -412,8 +304,8 @@ object AppState {
         }
     }
 
-    private fun sync(p: Player, full: Boolean) {
-        if (full || queue.size != p.mediaItemCount) {
+    private fun sync(p: Player, fullQueue: Boolean) {
+        if (fullQueue || queue.size != p.mediaItemCount) {
             val fresh = List(p.mediaItemCount) { MediaItems.toTrack(p.getMediaItemAt(it)) }
             if (fresh != queue.toList()) {
                 queue.clear()
@@ -422,6 +314,7 @@ object AppState {
         }
         currentIndex = if (p.mediaItemCount == 0) -1 else p.currentMediaItemIndex
         current = queue.getOrNull(currentIndex)
+        playPosition = if (current == null) 0 else playOrder(p, false).size + 1
         nextTrack = p.nextMediaItemIndex.let { if (it == C.INDEX_UNSET) null else queue.getOrNull(it) }
         isPlaying = p.isPlaying
         showPauseButton = !Util.shouldShowPlayButton(p)
@@ -429,11 +322,26 @@ object AppState {
         if (p.playbackState == Player.STATE_READY) playError = null
         shuffle = p.shuffleModeEnabled
         repeatMode = p.repeatMode
+        streamInfo = describeAudioFormat(p)
         updatePosition(p)
+    }
+
+    /** "opus · 160 kbps · 48 kHz" for the stats overlay, or null if unknown. */
+    private fun describeAudioFormat(p: Player): String? {
+        val group = p.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected } ?: return null
+        val index = (0 until group.length).firstOrNull { group.isTrackSelected(it) } ?: return null
+        val f = group.getTrackFormat(index)
+        val bitrate = listOf(f.bitrate, f.averageBitrate, f.peakBitrate).firstOrNull { it > 0 }
+        return listOfNotNull(
+            (f.codecs ?: f.sampleMimeType?.substringAfter('/')),
+            bitrate?.let { "${it / 1000} kbps" },
+            f.sampleRate.takeIf { it > 0 }?.let { "${it / 1000.0} kHz" }
+        ).joinToString(" · ").ifBlank { null }
     }
 
     private fun updatePosition(p: Player) {
         positionMs = p.currentPosition.coerceAtLeast(0L)
+        bufferedMs = p.totalBufferedDuration.coerceAtLeast(0L)
         val d = p.duration
         durationMs = if (d > 0) d else (current?.duration ?: 0) * 1000L
     }
@@ -445,25 +353,54 @@ object AppState {
                 controller?.let { updatePosition(it) }
                 if (sleepUntil > 0) {
                     val left = ((sleepUntil - System.currentTimeMillis()) / 1000).toInt()
-                    if (left <= 0) { sleepUntil = 0; sleepRemainingSec = 0 } else sleepRemainingSec = left
+                    if (left <= 0) {
+                        sleepUntil = 0
+                        sleepRemainingSec = 0
+                    } else {
+                        sleepRemainingSec = left
+                    }
                 }
                 delay(500)
             }
         }
     }
 
-    // ---------- Commands ----------
+    // =====================================================================
+    // Playback commands
+    // =====================================================================
 
     private fun start(c: Player) {
         miniPlayerDismissed = false
         playError = null
-        if (c.playbackState == Player.STATE_IDLE) c.prepare()
-        else if (c.playbackState == Player.STATE_ENDED) c.seekToDefaultPosition()
+        if (c.playbackState == Player.STATE_IDLE) {
+            c.prepare()
+        } else if (c.playbackState == Player.STATE_ENDED) {
+            c.seekToDefaultPosition()
+        }
         c.play()
     }
 
-    /** Plays a song right away, inserting it after the current one (or jumping to it if already queued). */
-    fun playNow(track: Track) {
+    /**
+     * A tap on one song in a list of suggestions or results (Home, Search, Related).
+     * What happens to the queue is the user's choice, see [TapBehavior].
+     */
+    fun playSong(list: List<Track>, index: Int) {
+        val track = list.getOrNull(index) ?: return
+        when (Prefs.tapBehavior.value) {
+            TapBehavior.LIST -> playQueue(list, index)
+            TapBehavior.INSERT -> playNow(track)
+            // Tapping what's already on keeps its queue. Files on the phone have no
+            // "similar songs" to fetch, so the list they're in is the queue.
+            TapBehavior.FRESH -> when {
+                track.url == current?.url -> withController { start(it) }
+                !track.url.startsWith("http") -> playQueue(list, index)
+                else -> playFresh(list, index)
+            }
+        }
+    }
+
+    /** Jumps to the song if it's queued, otherwise inserts it after the current one. */
+    private fun playNow(track: Track) {
         val t = withLocal(track)
         withController { c ->
             val existing = queue.indexOfFirst { it.url == t.url }
@@ -480,7 +417,41 @@ object AppState {
         }
     }
 
-    /** Replaces the queue with [tracks] and starts at [startIndex] (random start when shuffling). */
+    private var fillJob: Job? = null
+
+    /**
+     * A new queue that starts with this song; similar songs follow if that setting
+     * is on. If none can be fetched (offline, say), the rest of the list follows.
+     */
+    private fun playFresh(list: List<Track>, index: Int) {
+        val track = list[index]
+        playQueue(listOf(track))
+        if (Settings.autoPlayRelated) fillWithRelated(track, fallback = list.drop(index + 1), report = false)
+    }
+
+    private fun fillWithRelated(seed: Track, fallback: List<Track>, report: Boolean) {
+        fillJob?.cancel()
+        fillJob = scope.launch {
+            val related = try {
+                Extractor.getRelated(seed.url, seed.artist, seed.title)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptyList()
+            }
+            if (related.isEmpty() && report) toast("Couldn't find related songs")
+            val next = related.ifEmpty { fallback }
+            if (next.isEmpty()) return@launch
+            withController { c ->
+                // Only if the queue is still just the song we started from.
+                if (c.mediaItemCount == 1 && c.currentMediaItem?.let(MediaItems::toTrack)?.url == seed.url) {
+                    c.addMediaItems(next.map { MediaItems.fromTrack(withLocal(it)) })
+                }
+            }
+        }
+    }
+
+    /** Replaces the queue with [tracks] and starts at [startIndex] (or a random song when shuffling). */
     fun playQueue(tracks: List<Track>, startIndex: Int = 0, shuffled: Boolean = false) {
         if (tracks.isEmpty()) return
         val items = tracks.map { MediaItems.fromTrack(withLocal(it)) }
@@ -490,6 +461,13 @@ object AppState {
             c.setMediaItems(items, first, 0L)
             start(c)
         }
+    }
+
+    /** Plays a song followed by related songs. */
+    fun startRadio(track: Track) {
+        playQueue(listOf(track))
+        toast("Starting radio…")
+        fillWithRelated(track, fallback = emptyList(), report = true)
     }
 
     fun addToQueue(track: Track) = addAllToQueue(listOf(track))
@@ -520,7 +498,90 @@ object AppState {
         c.addMediaItem(index.coerceIn(0, c.mediaItemCount), MediaItems.fromTrack(withLocal(track)))
     }
 
-    fun clearQueue() = withController { it.clearMediaItems() }
+    // ---- Clearing. Each returns what it removed, so the queue sheet can offer Undo. ----
+
+    /** Indices that come after (or before) the current song in the order they actually play. */
+    private fun playOrder(p: Player, forward: Boolean): List<Int> {
+        val timeline = p.currentTimeline
+        if (timeline.isEmpty) return emptyList()
+        val out = ArrayList<Int>()
+        var i = p.currentMediaItemIndex
+        while (out.size < p.mediaItemCount) {
+            i = if (forward) timeline.getNextWindowIndex(i, Player.REPEAT_MODE_OFF, p.shuffleModeEnabled)
+            else timeline.getPreviousWindowIndex(i, Player.REPEAT_MODE_OFF, p.shuffleModeEnabled)
+            if (i == C.INDEX_UNSET) break
+            out.add(i)
+        }
+        return out
+    }
+
+    private fun removeIndices(pick: (MediaController) -> Collection<Int>, done: (List<Pair<Int, Track>>) -> Unit) =
+        withController { c ->
+            val indices = pick(c).filter { it in 0 until c.mediaItemCount }.distinct().sorted()
+            val removed = indices.map { it to MediaItems.toTrack(c.getMediaItemAt(it)) }
+            // Neighbouring songs go in one command.
+            runs(indices).asReversed().forEach { c.removeMediaItems(it.first, it.last + 1) }
+            done(removed)
+        }
+
+    fun clearUpcoming(done: (List<Pair<Int, Track>>) -> Unit) = removeIndices({ playOrder(it, true) }, done)
+
+    fun clearPlayed(done: (List<Pair<Int, Track>>) -> Unit) = removeIndices({ playOrder(it, false) }, done)
+
+    fun removeDuplicates(done: (List<Pair<Int, Track>>) -> Unit) = removeIndices({ c ->
+        val current = c.currentMediaItemIndex
+        val seen = HashSet<String>()
+        queue.getOrNull(current)?.let { seen.add(it.url) }
+        queue.indices.filter { it != current && !seen.add(queue[it].url) }
+    }, done)
+
+    /** Puts songs removed by one of the functions above back where they were. */
+    fun restore(removed: List<Pair<Int, Track>>) = withController { c ->
+        val byIndex = removed.toMap()
+        runs(removed.map { it.first }).forEach { run ->
+            c.addMediaItems(run.first.coerceAtMost(c.mediaItemCount), run.map { MediaItems.fromTrack(byIndex.getValue(it)) })
+        }
+    }
+
+    /** [sorted] indices grouped into unbroken stretches. */
+    private fun runs(sorted: List<Int>): List<IntRange> {
+        val out = ArrayList<IntRange>()
+        for (i in sorted) {
+            if (out.isNotEmpty() && out.last().last == i - 1) out[out.lastIndex] = out.last().first..i
+            else out.add(i..i)
+        }
+        return out
+    }
+
+    /** Empties the queue and stops. [done] gets an "undo" that brings it all back, paused. */
+    fun clearQueue(done: (undo: () -> Unit) -> Unit = {}) = withController { c ->
+        val tracks = List(c.mediaItemCount) { MediaItems.toTrack(c.getMediaItemAt(it)) }
+        val index = c.currentMediaItemIndex
+        val position = c.currentPosition
+        fillJob?.cancel()
+        c.pause()
+        c.clearMediaItems()
+        done {
+            withController { again ->
+                again.setMediaItems(tracks.map { MediaItems.fromTrack(it) }, index, position)
+                again.prepare()
+            }
+        }
+    }
+
+    /**
+     * After downloaded files are deleted: queued songs that pointed at them switch
+     * back to streaming, and imported files that are gone leave the queue.
+     */
+    fun repairQueue() = withController { c ->
+        for (i in c.mediaItemCount - 1 downTo 0) {
+            val t = MediaItems.toTrack(c.getMediaItemAt(i))
+            val local = t.localPath ?: continue
+            if (!local.startsWith("/") || java.io.File(local).exists()) continue
+            if (t.url.startsWith("http")) c.replaceMediaItem(i, MediaItems.fromTrack(t.copy(localPath = null)))
+            else c.removeMediaItem(i)
+        }
+    }
 
     fun skipTo(index: Int) = withController { c ->
         if (index in 0 until c.mediaItemCount) {
@@ -534,6 +595,7 @@ object AppState {
     }
 
     fun next() = withController { it.seekToNext() }
+
     fun prev() = withController { it.seekToPrevious() }
 
     fun seekTo(fraction: Float) = withController { c ->
@@ -545,13 +607,20 @@ object AppState {
         }
     }
 
-    /** Mini-player close button: pause, release audio resources, hide the mini player. */
+    /** Mini player swipe-down: stop playback and hide the mini player. */
     fun close() {
         miniPlayerDismissed = true
         withController { c ->
             c.pause()
             c.stop()
         }
+    }
+
+    fun seekBy(deltaMs: Long) = withController { c ->
+        val d = c.duration
+        val target = (c.currentPosition + deltaMs).coerceAtLeast(0L).let { if (d > 0) it.coerceAtMost(d) else it }
+        c.seekTo(target)
+        positionMs = target
     }
 
     fun toggleShuffle() = withController { it.shuffleModeEnabled = !it.shuffleModeEnabled }

@@ -48,3 +48,7 @@ enum class LibrarySort(val label: String, val orderBy: String) {
     MOST_PLAYED("Most played", "play_count DESC, last_played DESC"),
     RECENTLY_PLAYED("Recently played", "last_played DESC")
 }
+
+/** The 11-character YouTube video id in a watch, youtu.be or shorts URL, or null. */
+fun youtubeVideoId(url: String): String? =
+    Regex("(?:v=|youtu\\.be/|/shorts/)([A-Za-z0-9_-]{11})").find(url)?.groupValues?.get(1)

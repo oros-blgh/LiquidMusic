@@ -7,8 +7,7 @@ import android.net.Uri
 import androidx.media3.common.util.BitmapLoader
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import com.liquidmusic.app.data.Http
-import okhttp3.Request
+import com.liquidmusic.app.data.Covers
 import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -38,23 +37,19 @@ class LiquidBitmapLoader(private val context: Context) : BitmapLoader {
 
     override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> =
         Futures.submit(Callable {
-            val bytes = when (uri.scheme?.lowercase()) {
-                "http", "https" -> fetchHttp(uri)
-                else -> context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IOException("Couldn't open $uri")
+            when (uri.scheme?.lowercase()) {
+                "http", "https" -> Covers.fetchSquare(uri.toString(), NOTIFICATION_ART_PX)
+                    ?: throw IOException("Couldn't load artwork from $uri")
+                else -> {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IOException("Couldn't open $uri")
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        ?: throw IOException("Couldn't decode artwork at $uri")
+                }
             }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw IOException("Couldn't decode artwork at $uri")
         }, executor)
 
-    private fun fetchHttp(uri: Uri): ByteArray {
-        val req = Request.Builder()
-            .url(uri.toString())
-            .header("User-Agent", Http.MOBILE_UA)
-            .build()
-        Http.client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} for $uri")
-            return resp.body?.bytes() ?: throw IOException("Empty artwork body for $uri")
-        }
+    private companion object {
+        const val NOTIFICATION_ART_PX = 720
     }
 }

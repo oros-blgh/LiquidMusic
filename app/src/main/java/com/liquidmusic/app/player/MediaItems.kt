@@ -15,7 +15,10 @@ object MediaItems {
     private const val K_THUMB = "lm_thumb"
     private const val K_DUR = "lm_dur"
 
-    fun fromTrack(t: Track): MediaItem {
+    fun fromTrack(track: Track): MediaItem {
+        // A downloaded copy that has since been deleted: stream it instead.
+        val gone = track.localPath?.let { it.startsWith("/") && !File(it).exists() } == true
+        val t = if (gone && track.url.startsWith("http")) track.copy(localPath = null) else track
         val extras = Bundle().apply {
             putString(K_URL, t.url)
             putString(K_LOCAL, t.localPath)

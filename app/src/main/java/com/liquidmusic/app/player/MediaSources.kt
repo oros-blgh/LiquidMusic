@@ -15,20 +15,19 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import com.liquidmusic.app.data.AppState
+import com.liquidmusic.app.data.Settings
 import com.liquidmusic.app.data.Http
 import java.io.File
 
 /** Process-wide stream cache. SimpleCache must only ever have one instance per folder. */
 object MediaCache {
-    const val MAX_BYTES = 512L * 1024 * 1024
     @Volatile private var cache: SimpleCache? = null
 
     fun get(context: Context): SimpleCache =
         cache ?: synchronized(this) {
             cache ?: SimpleCache(
                 dir(context),
-                LeastRecentlyUsedCacheEvictor(MAX_BYTES),
+                LeastRecentlyUsedCacheEvictor(Settings.cacheMb * 1024L * 1024L),
                 StandaloneDatabaseProvider(context.applicationContext)
             ).also { cache = it }
         }
@@ -59,7 +58,7 @@ class RoutingMediaSourceFactory(context: Context) : MediaSource.Factory {
             .setCache(MediaCache.get(context))
             .setUpstreamDataSourceFactory(resolving)
             // Key on the page URL + quality, not the (expiring) stream URL.
-            .setCacheKeyFactory { spec -> "${spec.uri}|${AppState.mediaQuality}" }
+            .setCacheKeyFactory { spec -> "${spec.uri}|${Settings.audioQuality.id}" }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         remote = ProgressiveMediaSource.Factory(cached)
     }

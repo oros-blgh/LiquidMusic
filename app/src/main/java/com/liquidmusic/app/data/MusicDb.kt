@@ -45,7 +45,7 @@ data class Playlist(
  * All methods do disk I/O — call them off the main thread.
  */
 class MusicDb private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "liquid_music.db", null, 6) {
+    SQLiteOpenHelper(context.applicationContext, "liquid_music.db", null, 7) {
 
     companion object {
         @Volatile private var instance: MusicDb? = null
@@ -97,7 +97,13 @@ class MusicDb private constructor(context: Context) :
             )
         """)
         createHistory(db)
+        createHidden(db)
         createIndexes(db)
+    }
+
+    /** Device songs the user removed, so a rescan doesn't bring them back. */
+    private fun createHidden(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS hidden_paths (path TEXT PRIMARY KEY)")
     }
 
     private fun createHistory(db: SQLiteDatabase) {
@@ -145,6 +151,7 @@ class MusicDb private constructor(context: Context) :
         if (old < 6) {
             try { db.execSQL("ALTER TABLE playlists ADD COLUMN cover TEXT") } catch (_: Exception) {}
         }
+        if (old < 7) createHidden(db)
         createIndexes(db)
     }
 
@@ -314,21 +321,93 @@ class MusicDb private constructor(context: Context) :
      */
     fun deleteTrack(context: Context, track: LibraryTrack) {
         val db = writableDatabase
-        db.delete("tracks", "path=?", arrayOf(track.path))
-        db.delete("playlist_tracks", "path=?", arrayOf(track.path))
+        db.beginTransaction()
+        try {
+            // A removed download can still be streamed from history and the queue.
+            track.sourceUrl?.takeIf { it.startsWith("http") }?.let { source ->
+                val art = youtubeVideoId(source)?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" } ?: ""
+                db.execSQL("UPDATE history SET local_path=NULL, thumbnail=? WHERE url=?", arrayOf<Any>(art, source))
+                db.execSQL("UPDATE queue SET local_path=NULL, thumbnail=? WHERE url=?", arrayOf<Any>(art, source))
+            }
+            // An imported file with nowhere to stream from is gone for good: drop it from history.
+            if (track.sourceUrl?.startsWith("http") != true && track.path.startsWith(Storage.root(context).absolutePath)) {
+                db.delete("history", "url=?", arrayOf(track.path))
+            }
+            db.delete("tracks", "path=?", arrayOf(track.path))
+            db.delete("playlist_tracks", "path=?", arrayOf(track.path))
+            track.sourceUrl?.let { db.delete("playlist_tracks", "path=?", arrayOf(it)) }
+            // Songs from the phone's media library would come back on the next scan.
+            if (track.path.startsWith("content://")) {
+                db.insertWithOnConflict("hidden_paths", null, ContentValues().apply { put("path", track.path) }, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         val appDir = Storage.root(context).absolutePath
         if (track.path.startsWith(appDir)) File(track.path).delete()
         track.cover?.let { c -> if (c.startsWith(appDir)) File(c).delete() }
     }
 
-    /** Deletes every song stored under the app's music folder (used by "Clear downloads"). */
+    /** The library entry for a song, matched by its file, its stream URL or the URL it was downloaded from. */
+    fun findLibraryTrack(track: Track): LibraryTrack? {
+        val keys = listOfNotNull(track.localPath, track.url.takeIf { it.isNotBlank() }).distinct()
+        if (keys.isEmpty()) return null
+        val marks = keys.joinToString(",") { "?" }
+        val args = (keys + keys).toTypedArray()
+        return readableDatabase.rawQuery(
+            "SELECT * FROM tracks WHERE path IN ($marks) OR source_url IN ($marks) LIMIT 1", args
+        ).use { c -> if (c.moveToFirst()) c.toLibraryTrack() else null }
+    }
+
+    /** Device songs the user removed from the library. */
+    fun hiddenPaths(): Set<String> =
+        readableDatabase.rawQuery("SELECT path FROM hidden_paths", null)
+            .use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
+
+    /** Lets a rescan add removed device songs again. Returns how many there were. */
+    fun clearHiddenPaths(): Int = writableDatabase.delete("hidden_paths", null, null)
+
+    /**
+     * Deletes every downloaded and imported file. Downloaded songs stay liked and in
+     * their playlists (they stream again); imported files are gone for good.
+     * Playlist covers the user picked are kept.
+     */
     fun deleteAppFiles(context: Context) {
         val root = Storage.root(context)
+        val prefix = "${root.absolutePath}/%"
         val db = writableDatabase
-        db.delete("playlist_tracks", "path LIKE ?", arrayOf("${root.absolutePath}%"))
-        db.delete("tracks", "path LIKE ?", arrayOf("${root.absolutePath}%"))
-        root.deleteRecursively()
-        root.mkdirs()
+        db.beginTransaction()
+        try {
+            db.rawQuery("SELECT path, source_url, favorite, cover FROM tracks WHERE path LIKE ?", arrayOf(prefix)).use { c ->
+                while (c.moveToNext()) {
+                    val path = c.getString(0)
+                    val source = c.getString(1)
+                    if (source != null && source.startsWith("http")) {
+                        val art = youtubeVideoId(source)?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" } ?: ""
+                        db.execSQL("UPDATE playlist_tracks SET path=?, thumbnail=? WHERE path=?", arrayOf<Any>(source, art, path))
+                        db.execSQL("UPDATE history SET local_path=NULL, thumbnail=? WHERE url=?", arrayOf<Any>(art, source))
+                        db.execSQL("UPDATE queue SET local_path=NULL, thumbnail=? WHERE url=?", arrayOf<Any>(art, source))
+                        if (c.getInt(2) == 1) {
+                            db.execSQL(
+                                "UPDATE OR REPLACE tracks SET path=?, cover=?, source_url=NULL WHERE path=?",
+                                arrayOf<Any>(source, art, path)
+                            )
+                        } else db.delete("tracks", "path=?", arrayOf(path))
+                    } else {
+                        db.delete("playlist_tracks", "path=?", arrayOf(path))
+                        db.delete("tracks", "path=?", arrayOf(path))
+                    }
+                }
+            }
+            db.delete("history", "url LIKE ?", arrayOf(prefix))
+            db.delete("queue", "url LIKE ?", arrayOf(prefix))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        root.listFiles()?.filter { it.name != ".covers" }?.forEach { it.deleteRecursively() }
+        Storage.covers(context).listFiles()?.filter { !it.name.startsWith("playlist_") }?.forEach { it.delete() }
     }
 
     // ---------- Queue ----------
@@ -474,7 +553,8 @@ class MusicDb private constructor(context: Context) :
             buildList {
                 while (c.moveToNext()) {
                     val path = c.getString(0) ?: continue
-                    val local = c.getString(6) ?: path.takeIf { isLocalUri(it) }
+                    // A liked streamed song's "path" is its web address: that isn't a downloaded copy.
+                    val local = c.getString(6)?.takeIf { isLocalUri(it) } ?: path.takeIf { isLocalUri(it) }
                     add(
                         c.getInt(7) to Track(
                             title = c.getString(1) ?: "Unknown",

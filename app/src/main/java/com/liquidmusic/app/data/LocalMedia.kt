@@ -15,6 +15,7 @@ object LocalMedia {
 
     /** Copies a picked file into the app's music folder and adds it to the library, using its tags. */
     suspend fun importFile(context: Context, uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        var copy: File? = null
         try {
             val resolver = context.contentResolver
             val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -24,6 +25,7 @@ object LocalMedia {
             val ext = displayName.substringAfterLast('.', "").ifBlank { "m4a" }
             val baseName = displayName.substringBeforeLast('.')
             val dest = File(Storage.root(context), Storage.safeName(baseName, uri.toString(), ext))
+            copy = dest
             resolver.openInputStream(uri)?.use { input ->
                 dest.outputStream().use { input.copyTo(it) }
             } ?: return@withContext false
@@ -52,6 +54,7 @@ object LocalMedia {
             MusicDb.get(context).upsertTrack(dest.absolutePath, title, artist, album, cover, durationSec)
             true
         } catch (e: Exception) {
+            copy?.delete() // don't leave half a file behind
             false
         }
     }
@@ -71,6 +74,7 @@ object LocalMedia {
             MediaStore.Audio.Media.ALBUM_ID,
             MediaStore.Audio.Media.DURATION
         )
+        val hidden = db.hiddenPaths()
         var count = 0
         context.contentResolver.query(
             collection, projection,
@@ -79,10 +83,12 @@ object LocalMedia {
         )?.use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
+                val path = ContentUris.withAppendedId(collection, id).toString()
+                if (path in hidden) continue // removed by the user
                 val albumId = c.getLong(4)
                 val artist = c.getString(2)?.takeIf { it != MediaStore.UNKNOWN_STRING } ?: "Unknown"
                 db.upsertTrack(
-                    path = ContentUris.withAppendedId(collection, id).toString(),
+                    path = path,
                     title = c.getString(1) ?: "Unknown",
                     artist = artist,
                     album = c.getString(3) ?: "",
